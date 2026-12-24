@@ -23,7 +23,9 @@ import {
   defaultHighlightStyle,
   bracketMatching,
   indentUnit,
+  syntaxTree,
 } from "@codemirror/language";
+import { clipboardTable, tableMarkdown, tablePasteBlock } from "./clipboard.ts";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { search, searchKeymap, openSearchPanel, findNext as cmFindNext, findPrevious as cmFindPrevious } from "@codemirror/search";
 import { MarkdownDocument } from "./model.ts";
@@ -333,8 +335,30 @@ export const MarkdownEditor = forwardRef<EditorHandle, Props>(
               }
             }),
             EditorView.domEventHandlers({
-              paste(event) {
-                const images = [...(event.clipboardData?.files || [])].filter(
+              paste(event, view) {
+                const data = event.clipboardData;
+                if (!data) return false;
+                if (viewOptions.current.readOnly || rich.current?.composing || source.current?.composing) {
+                  event.preventDefault();
+                  return true;
+                }
+                const selection = view.state.selection.main;
+                let literal = ["fence", "code_block", "frontmatter", "math_block", "html_block"].includes(doc.nodeAt(selection.from)?.kind || "");
+                for (let node = syntaxTree(view.state).resolveInner(selection.from, 1); node.parent; node = node.parent) {
+                  if (node.name === "InlineCode") literal = true;
+                }
+                if (literal && (/<table\b/i.test(data.getData("text/html")) || data.getData("text/plain").includes("\t"))) {
+                  return false;
+                }
+                const table = !data.getData("text/x-open-typora-markdown") ? clipboardTable(data) : null;
+                const grid = table?.cells;
+                if (grid) {
+                  event.preventDefault();
+                  doc.closeGroup();
+                  insert(tablePasteBlock(tableMarkdown(grid, table?.align), doc.text, selection.from, selection.to), "paste");
+                  return true;
+                }
+                const images = [...(data.files || [])].filter(
                   (file) => file.type.startsWith("image/"),
                 );
                 if (!images.length) return false;

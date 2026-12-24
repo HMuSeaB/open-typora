@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { host } from "./host";
 import type { DocumentRecord, FileEntry, PathChange, RecentEntry, FileOperation } from "./types";
+import { executeGroupedClose, tabCloseTargets } from "./tabActions";
+import type { TabCloseKind } from "./tabActions";
 export function useDocuments(canPrepare: () => boolean = () => true) {
   const prepareEditor = useRef(canPrepare); prepareEditor.current = canPrepare;
   const [documents, setDocuments] = useState<DocumentRecord[]>([]),
@@ -341,45 +343,45 @@ export function useDocuments(canPrepare: () => boolean = () => true) {
     } catch (error) { notify(error); }
     finally { closing.current = false; setDocuments(records => [...records]); }
   }
-  async function closeOthers(keepId = current.current.activeId) {
-    if (!prepareEditor.current()) { setMessage("请先完成当前输入法组合输入，再关闭其他文档。"); return; }
+  async function closeGroup(kind: TabCloseKind, id = current.current.activeId) {
+    if (!prepareEditor.current()) {
+      setMessage(kind === "saved" ? "请先完成当前输入法组合输入，再关闭已保存文档。" : "请先完成当前输入法组合输入，再关闭其他文档。");
+      return;
+    }
     if (closing.current) return;
     closing.current = true;
     try {
       await Promise.allSettled([...inFlight.current.values()]);
-      const targetDocs = current.current.documents.filter(doc => doc.id !== keepId);
-      const remaining: DocumentRecord[] = [];
-      const keepDoc = current.current.documents.find(doc => doc.id === keepId);
-      if (keepDoc) remaining.push(keepDoc);
-
-      for (const record of targetDocs) {
-        if (record.content === record.savedContent) {
-          closed.current = [...closed.current.filter(item => item.id !== record.id), { id: record.id, name: record.name }].slice(-20);
-          continue;
-        }
-        const decision = await host.confirmClose(record.name);
-        if (decision === "cancel") {
-          remaining.push(record);
-          continue;
-        }
-        if (decision === "save") {
-          const saved = await host.save(record.id, record.content);
-          if (saved) {
-            closed.current = [...closed.current.filter(item => item.id !== record.id), { id: record.id, name: record.name }].slice(-20);
-          } else {
-            remaining.push(record);
-          }
-        } else {
-          closed.current = [...closed.current.filter(item => item.id !== record.id), { id: record.id, name: record.name }].slice(-20);
-        }
+      const targetIds = tabCloseTargets(current.current.documents, id, kind);
+      if (!targetIds.length) {
+        if (kind === "saved") setMessage("没有可关闭的已保存文档。");
+        return;
       }
-
-      await host.persist({
-        documents: remaining,
-        activeId: keepId,
+      const result = await executeGroupedClose({
+        documents: current.current.documents,
+        activeId: current.current.activeId,
+        targetIds,
+        confirmClose: name => host.confirmClose(name),
+        save: async record => {
+          const latest = current.current.documents.find(item => item.id === record.id) ?? record;
+          const saved = await host.save(latest.id, latest.content);
+          if (!saved) return false;
+          update(latest.id, saved);
+          return true;
+        },
+        discard: async record => {
+          if (record.path) await host.reload(record.id);
+        },
       });
-      setDocuments(remaining);
-      setActiveId(keepId);
+      if (!result.committed) return;
+      await host.persist({
+        documents: result.remaining,
+        activeId: result.nextActiveId,
+      });
+      setDocuments(result.remaining);
+      setActiveId(result.nextActiveId);
+      const closedIds = new Set(result.closed.map(item => item.id));
+      closed.current = [...closed.current.filter(item => !closedIds.has(item.id)), ...result.closed].slice(-20);
     } catch (error) {
       notify(error);
     } finally {
@@ -387,37 +389,11 @@ export function useDocuments(canPrepare: () => boolean = () => true) {
       setDocuments(records => [...records]);
     }
   }
+  async function closeOthers(keepId = current.current.activeId) {
+    return closeGroup("others", keepId);
+  }
   async function closeSaved() {
-    if (!prepareEditor.current()) { setMessage("请先完成当前输入法组合输入，再关闭已保存文档。"); return; }
-    if (closing.current) return;
-    closing.current = true;
-    try {
-      await Promise.allSettled([...inFlight.current.values()]);
-      const remaining = current.current.documents.filter(doc => {
-        const isSaved = doc.content === doc.savedContent;
-        if (isSaved) {
-          closed.current = [...closed.current.filter(item => item.id !== doc.id), { id: doc.id, name: doc.name }].slice(-20);
-          return false;
-        }
-        return true;
-      });
-
-      const nextActiveId = remaining.some(doc => doc.id === current.current.activeId)
-        ? current.current.activeId
-        : remaining[0]?.id || "";
-
-      await host.persist({
-        documents: remaining,
-        activeId: nextActiveId,
-      });
-      setDocuments(remaining);
-      setActiveId(nextActiveId);
-    } catch (error) {
-      notify(error);
-    } finally {
-      closing.current = false;
-      setDocuments(records => [...records]);
-    }
+    return closeGroup("saved");
   }
   async function reopen() {
     const item = closed.current.at(-1);
